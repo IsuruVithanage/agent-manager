@@ -30,7 +30,21 @@ Most signatures always prove an agent. The conditional ones (see ``Condition``):
   (``agents.realtime``) is imported from the ``agents`` package, a name local packages use too, so it is proven
   only when the nearest manifest declares ``openai-agents``, and is no match when ``agents`` is a module of the
   repository. ``Runner.run(...)`` only runs an agent, so it is not one;
-- a CrewAI ``Crew`` labels the agents it links with ``crew``; one that links none is Not sure itself.
+- a CrewAI ``Crew`` labels the agents it links with ``crew``; one that links none is Not sure itself;
+- a Microsoft Agent Framework agent is imported from ``agent_framework``, a name local packages use too, so
+  it is proven only when the nearest manifest declares ``agent-framework`` (or an ``agent-framework-*``
+  package), and is no match when ``agent_framework`` is a module of the repository. Its agents are
+  ``Agent`` (``ChatAgent`` before 1.0.0b260210), ``create_harness_agent(...)``, the ``ClaudeAgent`` of
+  ``agent_framework.anthropic``, and an agent built from a chat client with ``client.as_agent(...)``
+  (``create_agent`` before 1.0.0b260130). Those two are methods of any chat client (``OpenAIChatClient``,
+  ``AnthropicClient``, ``FoundryChatClient`` and the others), so like the C# extension methods they count
+  only in a file that imports ``agent_framework``, and only when they pass ``instructions=``: a workflow's
+  ``as_agent(...)`` takes none and is an orchestration, whose agents are found on their own. A
+  ``create_agent(...)`` that passes ``model=`` is a Foundry agents client's, which creates an agent hosted
+  in Foundry (the chat clients' took ``model_id``).
+
+A Claude Agent SDK ``query(...)`` runs the agent once (``Signature.runs``), so it is named after its enclosing
+function, not the variable that holds its messages.
 
 Left out on purpose:
 
@@ -43,10 +57,17 @@ Left out on purpose:
 - Semantic Kernel's orchestrations and group chats, whose agents are found on their own; its
   ``AutoGenConversableAgent``, which wraps an AutoGen agent found on its own; and its ``BedrockAgent`` and
   ``CopilotStudioAgent``, clients of agents hosted elsewhere. The C# rules leave out the same classes. Agents
-  built from a YAML spec (``AgentRegistry.create_from_yaml``, ``<Agent>.from_yaml``) are not found either.
+  built from a YAML spec (``AgentRegistry.create_from_yaml``, ``<Agent>.from_yaml``) are not found either;
+- Microsoft Agent Framework workflows and orchestrations, ``WorkflowAgent``, ``DurableAIAgent`` (which
+  wraps an agent found on its own) and ``FoundryAgent`` (a client of an agent hosted in Foundry);
+- the Claude Agent SDK's ``AgentDefinition`` subagents, which run inside the ``query`` or
+  ``ClaudeSDKClient`` agent that is found, and the older ``claude_code_sdk`` package;
+- Agno's ``RemoteAgent`` and ``RemoteTeam`` (clients of agents served elsewhere) and its workflows, and
+  phidata (``phi``), the name Agno had before 1.0.
 
-Every signature is from rule pack 1 (``Signature.since``) except the Semantic Kernel ones (pack 2) and the
-OpenAI Agents SDK ``SandboxAgent`` and ``RealtimeAgent`` (pack 3).
+Every signature is from rule pack 1 (``Signature.since``) except the Semantic Kernel ones (pack 2), the
+OpenAI Agents SDK ``SandboxAgent`` and ``RealtimeAgent`` (pack 3), and the Claude Agent SDK, Microsoft Agent
+Framework and Agno ones (pack 4).
 """
 
 from amp_shadow_runner.engine.imports import Symbol
@@ -55,6 +76,8 @@ from amp_shadow_runner.engine.signatures import (
     CrewLinking,
     Framework,
     RuleSet,
+    Shape,
+    Signature,
     ToolWiring,
     added_in,
     agent_class,
@@ -65,6 +88,8 @@ from amp_shadow_runner.engine.signatures import (
     conditional_class,
     factories,
 )
+
+_MAF = "agent_framework"
 
 _LANGCHAIN_FACTORIES = (
     "create_react_agent",
@@ -90,6 +115,13 @@ PYTHON = RuleSet(
         Framework("smolagents", ("smolagents",), ("smolagents",)),
         Framework("semantic-kernel", ("semantic_kernel",), ("semantic-kernel",)),
         Framework("openai-agents", ("agents",), ("openai-agents",)),
+        Framework("claude-agent-sdk", ("claude_agent_sdk",), ("claude-agent-sdk",)),
+        Framework(
+            "microsoft-agent-framework",
+            (_MAF, "agent_framework_claude"),
+            ("agent-framework", "agent-framework-*"),
+        ),
+        Framework("agno", ("agno",), ("agno",)),
     ),
     signatures=(
         # LangChain: the legacy agents (langchain 0.x, and langchain_classic since 1.0), and create_agent (1.0).
@@ -226,6 +258,48 @@ PYTHON = RuleSet(
             *conditional_calls(
                 "openai-agents", "agents.realtime.agent", "RealtimeAgent", condition=Condition.DEPENDENCY
             ),
+        ),
+        *added_in(
+            4,
+            # Claude Agent SDK: each ``query(...)`` runs the agent once, and a ``ClaudeSDKClient`` holds a
+            # conversation with it.
+            *(
+                Signature("claude-agent-sdk", Symbol(module, "query"), Shape.CALL, runs=True)
+                for module in ("claude_agent_sdk", "claude_agent_sdk.query")
+            ),
+            *factories("claude-agent-sdk", "claude_agent_sdk", "ClaudeSDKClient"),
+            *factories("claude-agent-sdk", "claude_agent_sdk.client", "ClaudeSDKClient"),
+            # Microsoft Agent Framework (see the module docstring).
+            *conditional_calls(
+                "microsoft-agent-framework",
+                _MAF,
+                "Agent",
+                "ChatAgent",
+                "create_harness_agent",
+                condition=Condition.DEPENDENCY,
+            ),
+            *conditional_calls(
+                "microsoft-agent-framework", f"{_MAF}.anthropic", "ClaudeAgent", condition=Condition.DEPENDENCY
+            ),
+            *conditional_calls(
+                "microsoft-agent-framework", "agent_framework_claude", "ClaudeAgent", condition=Condition.DEPENDENCY
+            ),
+            *(
+                Signature(
+                    "microsoft-agent-framework",
+                    Symbol(_MAF, method),
+                    Shape.EXTENSION,
+                    requires="instructions",
+                    rejects="model",
+                    condition=Condition.DEPENDENCY,
+                )
+                for method in ("as_agent", "create_agent")
+            ),
+            # Agno (formerly phidata): an agent, and a team, whose leader is an agent with its own model.
+            *agent_classes("agno", "agno.agent", "Agent"),
+            *agent_classes("agno", "agno.agent.agent", "Agent"),
+            *agent_classes("agno", "agno.team", "Team"),
+            *agent_classes("agno", "agno.team.team", "Team"),
         ),
     ),
     wiring=ToolWiring(

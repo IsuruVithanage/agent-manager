@@ -771,3 +771,107 @@ def test_a_crew_outside_test_code_does_not_link_an_agent_in_it(tmp_path: Path) -
         ("r:main.py:crew", None, Verdict.NOT_SURE, None),
         ("r:tests/fixtures.py:researcher", "test", Verdict.PROVEN, {"crew": "crew"}),
     ]
+
+
+MAF = "from agent_framework import Agent\nhelper = Agent(client, 'Be brief.', name='Helper')\n"
+MAF_CLIENT = (
+    "from agent_framework.openai import OpenAIChatClient\n"
+    "writer = OpenAIChatClient().as_agent(name='Writer', instructions='i')\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"requirements.txt": "agent-framework>=1.26.0\n", "main.py": MAF}, [("Helper", "proven")]),
+        ({"requirements.txt": "agent-framework-core\n", "main.py": MAF_CLIENT}, [("Writer", "proven")]),
+        # Any agent-framework-* package declares the framework.
+        (
+            {"pyproject.toml": '[project]\ndependencies = ["agent_framework_foundry"]\n', "main.py": MAF},
+            [("Helper", "proven")],
+        ),
+        # No manifest declares it, or the nearest manifest does not.
+        ({"main.py": MAF, "writer.py": MAF_CLIENT}, [("Helper", "not_sure"), ("Writer", "not_sure")]),
+        (
+            {"requirements.txt": "agent-framework\n", "svc/requirements.txt": "openai\n", "svc/main.py": MAF},
+            [("Helper", "not_sure")],
+        ),
+        # A package of the repository named agent_framework: no match at all.
+        ({"requirements.txt": "agent-framework\n", "main.py": MAF, "agent_framework/__init__.py": "x = 1\n"}, []),
+    ],
+)
+def test_microsoft_agent_framework_is_proven_by_its_dependency(
+    tmp_path: Path, files: dict[str, str], expected: list[tuple[str, str]]
+) -> None:
+    _write(tmp_path, files)
+    findings = scan_tree(tmp_path, repository="r").findings
+    assert [(f.name, f.verdict) for f in findings] == expected
+    for finding in findings:
+        assert finding.framework == "microsoft-agent-framework"
+        codes = [e.code for e in finding.evidence]
+        assert codes == (
+            ["d1_agent_dependency", "d2_agent_import"] if finding.verdict == "proven" else ["d2_agent_import"]
+        )
+
+
+def test_microsoft_agent_framework_harness_and_subagents(tmp_path: Path) -> None:
+    # The shape of a real project: a harness orchestrator that builds its subagents in a factory method.
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "agent-framework>=1.26.0\nfastapi\n",
+            "app/orchestrator.py": (
+                "from agent_framework import Agent, create_harness_agent\n"
+                "def build_orchestrator(client):\n"
+                "    agent = create_harness_agent(client, name='orchestrator', agent_instructions='i')\n"
+                "    return agent\n"
+            ),
+            "app/factory.py": (
+                "from agent_framework import Agent\n"
+                "class SubagentFactory:\n"
+                "    async def create(self, spec):\n"
+                "        agent = Agent(self._client, spec.instructions, name=spec.name)\n"
+                "        return agent\n"
+            ),
+        },
+    )
+    findings = scan_tree(tmp_path, repository="r").findings
+    assert [(f.path, f.line, f.verdict, f.external_id) for f in findings] == [
+        ("app/factory.py", 4, "proven", "r:app/factory.py:SubagentFactory.create.agent"),
+        ("app/orchestrator.py", 3, "proven", "r:app/orchestrator.py:build_orchestrator.orchestrator"),
+    ]
+    assert all(f.attributes["framework"] == "microsoft-agent-framework" for f in findings)
+
+
+@pytest.mark.parametrize(
+    ("files", "framework"),
+    [
+        (
+            {
+                "requirements.txt": "claude-agent-sdk\n",
+                "main.py": "from claude_agent_sdk import query\nasync def ask():\n    return query(prompt='p')\n",
+            },
+            "claude-agent-sdk",
+        ),
+        (
+            {
+                "pyproject.toml": '[project]\ndependencies = ["agno"]\n',
+                "main.py": "from agno.agent import Agent\nfrom agno.team import Team\nask = Agent(model=m)\n"
+                "crew = Team(members=[ask], model=m)\n",
+            },
+            "agno",
+        ),
+    ],
+)
+def test_claude_agent_sdk_and_agno_are_proven_with_their_dependency(
+    tmp_path: Path, files: dict[str, str], framework: str
+) -> None:
+    _write(tmp_path, files)
+    findings = scan_tree(tmp_path, repository="r").findings
+    assert findings
+    for finding in findings:
+        assert (finding.framework, finding.verdict) == (framework, "proven")
+        assert [e.code for e in finding.evidence] == ["d1_agent_dependency", "d2_agent_import"]
+    # Without a manifest they are still proven: their module names are their own.
+    (tmp_path / next(n for n in files if n != "main.py")).unlink()
+    assert {f.verdict for f in scan_tree(tmp_path, repository="r").findings} == {"proven"}

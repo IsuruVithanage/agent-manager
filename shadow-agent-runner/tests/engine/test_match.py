@@ -1000,3 +1000,150 @@ def test_a_parameter_of_another_function_hides_nothing() -> None:
         "def other(researcher):\n    pass\ndef mk():\n    return Crew(agents=[researcher])\n"
     )
     assert [m.place for crew in _file(source).crews for m in crew.members] == ["researcher"]
+
+
+# Rule pack 4: the Claude Agent SDK, the Microsoft Agent Framework and Agno.
+
+
+@pytest.mark.parametrize(
+    ("source", "framework", "name"),
+    [
+        # Claude Agent SDK: each query() runs the agent, and a ClaudeSDKClient holds a conversation with it.
+        (
+            "from claude_agent_sdk import query\nasync def ask():\n    async for m in query(prompt='hi'):\n"
+            "        print(m)",
+            "claude-agent-sdk",
+            "ask",
+        ),
+        ("from claude_agent_sdk.query import query\ndef x():\n    return query(prompt='p')", "claude-agent-sdk", "x"),
+        (
+            "from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient\n"
+            "x = ClaudeSDKClient(options=ClaudeAgentOptions(system_prompt='s'))",
+            "claude-agent-sdk",
+            "x",
+        ),
+        ("import claude_agent_sdk\nx = claude_agent_sdk.ClaudeSDKClient()", "claude-agent-sdk", "x"),
+        ("from claude_agent_sdk.client import ClaudeSDKClient\nx = ClaudeSDKClient()", "claude-agent-sdk", "x"),
+        # The client's own query() method only sends a prompt to the agent the client is.
+        (
+            "from claude_agent_sdk import ClaudeSDKClient\nasync def chat():\n    async with ClaudeSDKClient() as c:\n"
+            "        await c.query('hi')",
+            "claude-agent-sdk",
+            "chat",
+        ),
+        # Agno: an agent, and a team, whose leader is an agent with its own model.
+        ("from agno.agent import Agent\nx = Agent(model=m, instructions='i')", "agno", "x"),
+        ("from agno.agent.agent import Agent\nx = Agent()", "agno", "x"),
+        ("from agno.team import Team\nx = Team(members=[a, b], model=m)", "agno", "x"),
+        ("from agno.team.team import Team\nx = Team(members=[a])", "agno", "x"),
+        ("import agno.agent\nx = agno.agent.Agent()", "agno", "x"),
+        ("from agno.agent import Agent\nclass x(Agent):\n    pass", "agno", "x"),
+    ],
+)
+def test_claude_agent_sdk_and_agno_always_prove_an_agent(source: str, framework: str, name: str) -> None:
+    (match,) = _matches(source)
+    assert (match.framework, match.name, match.signature.condition, match.signature.since) == (framework, name, None, 4)
+
+
+def test_agno_model_and_tools_are_read() -> None:
+    (match,) = _matches("from agno.agent import Agent\nx = Agent(model='gpt-4o', tools=[search, fetch])")
+    assert (match.model, match.tools) == ("gpt-4o", ("search", "fetch"))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from agent_framework import Agent\nx = Agent(client, 'Be brief.')",
+        "from agent_framework import Agent\nx = Agent(client=c, instructions='i', tools=[t])",
+        "import agent_framework as af\nx = af.Agent(client)",
+        # The name before 1.0.0b260210.
+        "from agent_framework import ChatAgent\nx = ChatAgent(chat_client=c, instructions='i')",
+        "from agent_framework import create_harness_agent\nx = create_harness_agent(client, agent_instructions='i')",
+        "from agent_framework.anthropic import ClaudeAgent\nx = ClaudeAgent(instructions='i')",
+        "from agent_framework_claude import ClaudeAgent\nx = ClaudeAgent(instructions='i')",
+        # A chat client's agent builder, on any client, in a file that imports agent_framework or a module under it.
+        "from agent_framework.openai import OpenAIChatClient\nx = OpenAIChatClient().as_agent(instructions='i')",
+        "from agent_framework.azure import AzureOpenAIChatClient\nc = AzureOpenAIChatClient()\n"
+        "x = c.as_agent(name='x', instructions='i')",
+        "import agent_framework.anthropic\nx = self.client.as_agent(instructions=text, tools=[t])",
+        "from agent_framework import tool\nx = make_client().as_agent(instructions='i')",
+        # Its name before 1.0.0b260130.
+        "from agent_framework.openai import OpenAIChatClient\nx = OpenAIChatClient().create_agent(instructions='i')",
+    ],
+)
+def test_microsoft_agent_framework_is_a_conditional_match(source: str) -> None:
+    (match,) = _matches(source)
+    assert (match.framework, match.name, match.signature.condition, match.signature.since) == (
+        "microsoft-agent-framework",
+        "x",
+        Condition.DEPENDENCY,
+        4,
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Importing a framework without building an agent.
+        "from agent_framework import Agent, tool\n@tool\ndef f() -> str:\n    return 'x'",
+        "from agno.agent import Agent\ndef f(a: Agent) -> Agent:\n    return a",
+        "from claude_agent_sdk import ClaudeAgentOptions\nx = ClaudeAgentOptions(system_prompt='s')",
+        # A workflow wrapped as an agent passes no instructions: an orchestration, whose agents are found on their
+        # own. Nor is an agent builder that passes no instructions.
+        "from agent_framework import WorkflowBuilder\nx = WorkflowBuilder(start_executor=a).build().as_agent()",
+        "from agent_framework import WorkflowBuilder\nx = workflow.as_agent(name='w')",
+        "from agent_framework.openai import OpenAIChatClient\nx = OpenAIChatClient().as_agent(instructions=None)",
+        # The method in a file that imports no agent_framework module: any class may have such a method.
+        "from openai import OpenAI\nx = client.as_agent(instructions='i')",
+        "from agent_framework_tools import helper\nx = client.as_agent(instructions='i')",
+        "from .agent_framework import helper\nx = client.as_agent(instructions='i')",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import agent_framework\nx = c.as_agent(instructions='i')",
+        # A plain function of that name, or another method of a client.
+        "import agent_framework\nx = as_agent(instructions='i')",
+        "from agent_framework.openai import OpenAIChatClient\nx = OpenAIChatClient().get_response('hi')",
+        # Left out on purpose: Claude Agent SDK subagents, the older claude_code_sdk, and Agno's remote agents and
+        # workflows.
+        "from claude_agent_sdk import AgentDefinition\nx = AgentDefinition(description='d', prompt='p')",
+        "from claude_code_sdk import query\nx = query(prompt='p')",
+        "from agno.agent import RemoteAgent\nx = RemoteAgent(base_url=u, agent_id='a')",
+        "from agno.workflow import Workflow\nx = Workflow(steps=[a])",
+        # A same-named local function.
+        "def query(prompt):\n    pass\nx = query(prompt='p')",
+        # A Foundry agents client's create_agent(model=...) creates an agent hosted in Foundry.
+        "from agent_framework import ChatAgent\nx = project.agents.create_agent(model='gpt-4o', instructions='i')",
+        # A helper of the repository's own: a method the file defines, or one of a module it imports.
+        "from agent_framework import Agent\nclass Bot:\n    def create_agent(self, instructions):\n        return 1\n"
+        "    def build(self):\n        self.a = self.create_agent(instructions='A')",
+        "import agent_framework\nfrom app import factory\nx = factory.create_agent(instructions='i')",
+        "import agent_framework\nimport app.factories\nx = app.factories.make.as_agent(instructions='i')",
+    ],
+)
+def test_pack_4_no_match(source: str) -> None:
+    assert _matches(source) == ()
+
+
+@pytest.mark.parametrize(
+    ("source", "local", "matched"),
+    [
+        ("from agent_framework import Agent\nx = Agent(c)\n", {"agent_framework"}, False),
+        ("from agent_framework import Agent\nx = Agent(c)\n", set(), True),
+        ("from agent_framework.openai import C\nx = C().as_agent(instructions='i')\n", {"agent_framework"}, False),
+        ("from agent_framework.openai import C\nx = C().as_agent(instructions='i')\n", set(), True),
+    ],
+)
+def test_microsoft_agent_framework_from_a_local_module_is_no_match(source: str, local: set[str], matched: bool) -> None:
+    assert bool(_file(source, lambda module: module in local).matches) is matched
+
+
+def test_claude_query_is_named_after_its_function_not_its_result() -> None:
+    source = (
+        "from claude_agent_sdk import query\nasync def review():\n    stream = query(prompt='a')\n"
+        "    other = query(prompt='b')\n    return stream, other\n"
+    )
+    assert [(m.name, m.qualified) for m in _matches(source)] == [("review", "review"), ("review", "review")]
+
+
+def test_an_agent_framework_receiver_still_matches() -> None:
+    # A client imported from agent_framework, or a module under it, is the framework's own.
+    source = "from agent_framework.openai import client\nx = client.as_agent(instructions='i')"
+    assert [m.framework for m in _matches(source)] == ["microsoft-agent-framework"]

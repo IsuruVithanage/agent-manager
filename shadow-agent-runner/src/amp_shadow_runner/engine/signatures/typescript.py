@@ -29,9 +29,18 @@ Most signatures always prove an agent. The conditional ones (see ``Condition``):
   looked at: TypeScript imports name files by relative path and bundler aliases, which the engine does not
   resolve.
 
+A Claude Agent SDK ``query(...)`` runs the agent once and returns its messages, so like ``generateText`` its
+variable names a result, and the agent is named after the enclosing function.
+
 Left out on purpose: classes deriving from an agent class (rare in TypeScript), ``run(...)`` of the
 OpenAI Agents SDK and ``Runner``, which only run an agent, and the AI SDK ``Agent`` type, an interface since
-AI SDK 6 (its classes are ``Experimental_Agent`` in AI SDK 5 and ``ToolLoopAgent`` in AI SDK 6).
+AI SDK 6 (its classes are ``Experimental_Agent`` in AI SDK 5 and ``ToolLoopAgent`` in AI SDK 6). As in the
+Python rules, Google ADK's ``SequentialAgent``, ``ParallelAgent`` and ``LoopAgent`` orchestrate sub-agents
+found on their own, and the Claude Agent SDK's subagents (plain ``agents`` objects) run inside the
+``query`` that is found.
+
+Every signature is from rule pack 1 (``Signature.since``) except the Claude Agent SDK and Google ADK ones
+(pack 4).
 """
 
 from amp_shadow_runner.engine.imports import Symbol
@@ -42,9 +51,12 @@ from amp_shadow_runner.engine.signatures import (
     Shape,
     Signature,
     ToolWiring,
+    added_in,
     conditional_calls,
     factories,
 )
+
+_CLAUDE = "@anthropic-ai/claude-agent-sdk"
 
 TYPESCRIPT = RuleSet(
     frameworks=(
@@ -57,6 +69,8 @@ TYPESCRIPT = RuleSet(
         Framework("vercel-ai-sdk", ("ai",), ("ai",)),
         Framework("langgraph", ("@langchain/langgraph",), ("@langchain/langgraph",)),
         Framework("langchain", ("langchain", "@langchain/core"), ("langchain",)),
+        Framework("claude-agent-sdk", (_CLAUDE,), (_CLAUDE,)),
+        Framework("google-adk", ("@google/adk",), ("@google/adk",)),
     ),
     signatures=(
         # Mastra: ``new Agent({ name, instructions, model, tools })`` from @mastra/core or @mastra/core/agent.
@@ -88,6 +102,14 @@ TYPESCRIPT = RuleSet(
         ),
         Signature("langchain", Symbol("langchain", "AgentExecutor"), Shape.CALL, absorbs="agent"),
         Signature("langchain", Symbol("langchain", "AgentExecutor.fromAgentAndTools"), Shape.FACTORY, absorbs="agent"),
+        *added_in(
+            4,
+            # Claude Agent SDK: each ``query({ prompt, options })`` runs the agent.
+            Signature("claude-agent-sdk", Symbol(_CLAUDE, "query"), Shape.CALL, runs=True),
+            # Google ADK for TypeScript: ``new LlmAgent({ name, model, instruction, tools })``, also exported as
+            # ``Agent``.
+            *factories("google-adk", "@google/adk", "LlmAgent", "Agent"),
+        ),
     ),
     wiring=ToolWiring(
         calls=frozenset({Symbol("@langchain/langgraph", "ToolNode")}),

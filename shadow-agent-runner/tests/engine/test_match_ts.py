@@ -607,3 +607,92 @@ TWO_AGENTS = [
 @pytest.mark.parametrize("code", TWO_AGENTS)
 def test_two_agents_stay_two(code: str) -> None:
     assert len(_matches(f'import {{ Agent }} from "@mastra/core/agent";\n{code}\n')) == 2
+
+
+# Rule pack 4: the Claude Agent SDK and Google ADK for TypeScript.
+
+
+@pytest.mark.parametrize(
+    ("source", "framework", "name"),
+    [
+        # Google ADK: LlmAgent, also exported as Agent.
+        (
+            'import { LlmAgent } from "@google/adk";\nconst x = new LlmAgent({ model: "gemini-2.5-flash", tools });',
+            "google-adk",
+            "x",
+        ),
+        (
+            'import { Agent } from "@google/adk";\nconst x = new Agent({ name: "x", instruction: "i" });',
+            "google-adk",
+            "x",
+        ),
+        ('import * as adk from "@google/adk";\nconst x = new adk.LlmAgent({ instruction: "i" });', "google-adk", "x"),
+        ('const { LlmAgent } = require("@google/adk");\nconst x = new LlmAgent({});', "google-adk", "x"),
+        # Claude Agent SDK: query() runs the agent, so its variable holds a result and the function names it.
+        (
+            'import { query } from "@anthropic-ai/claude-agent-sdk";\nexport async function x() {\n'
+            '  const messages = query({ prompt: "hi", options: { model: "claude-x" } });\n'
+            "  for await (const m of messages) console.log(m);\n}",
+            "claude-agent-sdk",
+            "x",
+        ),
+        (
+            'import * as claude from "@anthropic-ai/claude-agent-sdk";\nasync function x() {\n'
+            '  for await (const m of claude.query({ prompt: "hi" })) console.log(m);\n}',
+            "claude-agent-sdk",
+            "x",
+        ),
+    ],
+)
+def test_pack_4_signature(source: str, framework: str, name: str) -> None:
+    (match,) = _matches(source)
+    assert (match.framework, match.name, match.signature.condition, match.signature.since) == (framework, name, None, 4)
+
+
+def test_adk_model_and_tools_are_read() -> None:
+    (match,) = _matches(
+        'import { LlmAgent } from "@google/adk";\n'
+        'const x = new LlmAgent({ name: "x", model: "gemini-2.5-flash", tools: [getWeather] });'
+    )
+    assert (match.model, match.tools) == ("gemini-2.5-flash", ("getWeather",))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Importing a framework without building an agent.
+        'import { tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";\nconst s = createSdkMcpServer({});',
+        'import { LlmAgent } from "@google/adk";\nfunction f(a: LlmAgent): LlmAgent { return a; }',
+        # Orchestrators: their sub-agents are found on their own.
+        'import { SequentialAgent } from "@google/adk";\nconst x = new SequentialAgent({ subAgents: [a, b] });',
+        'import { ParallelAgent, LoopAgent } from "@google/adk";\nnew ParallelAgent({});\nnew LoopAgent({});',
+        # A query() of another package, or a method of that name.
+        'import { query } from "./db";\nconst rows = query({ prompt: "x" });',
+        'import { query } from "@anthropic-ai/claude-agent-sdk";\nconst r = db.query({ prompt: "x" });',
+    ],
+)
+def test_pack_4_no_match(source: str) -> None:
+    assert _matches(source) == ()
+
+
+def test_scan_tree_proves_claude_and_adk_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"dependencies": {"@google/adk": "^1.0", "@anthropic-ai/claude-agent-sdk": "^0.3"}}',
+            "src/weather.ts": 'import { LlmAgent } from "@google/adk";\n'
+            'export const weather = new LlmAgent({ name: "weather", model: "gemini-2.5-flash" });\n',
+            "src/review.ts": 'import { query } from "@anthropic-ai/claude-agent-sdk";\n'
+            'export async function review() {\n  return query({ prompt: "Review this" });\n}\n',
+        },
+    )
+    findings = scan_tree(tmp_path, repository="web").findings
+    assert [(f.external_id, f.framework, f.verdict) for f in findings] == [
+        ("web:src/review.ts:review", "claude-agent-sdk", "proven"),
+        ("web:src/weather.ts:weather", "google-adk", "proven"),
+    ]
+    for finding in findings:
+        assert [(e.code, e.source) for e in finding.evidence] == [
+            ("d1_agent_dependency", "package.json"),
+            ("d2_agent_import", finding.path),
+        ]

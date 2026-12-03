@@ -20,8 +20,17 @@ Call targets (``Agent``, ``crewai.Agent``, ``ReActAgent.from_tools``, ``Agent[De
 resolved through the file's ``ImportTable``, so a same-named local class never matches. Each matched node
 gives one ``Match``, even when fallback imports make it resolve to several symbols.
 
+A ``Shape.EXTENSION`` signature is a method called on any object (``client.as_agent(...)``, a Microsoft Agent
+Framework chat client's), which no import resolves: it matches a call of a method of that name only in a file
+that imports the signature's module or a module under it (``agent_framework.openai``), with no type-only
+import counting. A call that resolves through the imports is matched as such first. The method is the
+repository's own, and no match, when the file defines a function or method of that name
+(``self.create_agent(...)`` calling a helper), or when the object it is called on is a name the file imports
+from another module (``factory.create_agent(...)`` after ``from app import factory``).
+
 A match's name is, in order: a short string literal passed as ``name=``; the variable the call is assigned
-to (``support = Agent(...)``, or the attribute in ``self.support = Agent(...)``); the class name for a
+to (``support = Agent(...)``, or the attribute in ``self.support = Agent(...)``), except for a signature
+that ``runs`` the agent (Claude Agent SDK ``query``), whose variable holds a result; the class name for a
 subclass; the nearest enclosing function (``def researcher(self): return Agent(...)``, the CrewAI
 template); else ``<framework>-agent``. No name holds a line number, so adding code above an agent never
 renames it. ``Match.named`` tells a ``name=`` literal apart; ``naming`` decides the name the agent is shown
@@ -85,14 +94,14 @@ about one graph: every graph of a file that wires tools counts as wired. A file 
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 import tree_sitter
 
 from amp_shadow_runner.engine.branches import branch_table, repeats
 from amp_shadow_runner.engine.budget import WALK_CHECK_EVERY, check
-from amp_shadow_runner.engine.imports import ImportKind, ImportTable, Symbol
+from amp_shadow_runner.engine.imports import Import, ImportKind, ImportTable, Symbol
 from amp_shadow_runner.engine.signatures import Condition, RuleSet, Shape, Signature, Wiring
 from amp_shadow_runner.engine.signatures.python import PYTHON
 
@@ -224,9 +233,13 @@ def match_python_file(
     references = look and bool(rules.wiring.references)
     bound = {imp.local for imp in live if imp.local is not None}
     wildcard = any(imp.kind == ImportKind.WILDCARD for imp in live)
+    extensions = _extensions(live, rules)
+    if extensions:  # A method the file defines itself is the repository's own.
+        for name in _defined_functions(tree.root_node, reader):
+            extensions.pop(name, None)
     for node, parent in _walk(tree.root_node):
         if node.type == "call":
-            item = reader.call(node, path, imports, rules, is_local)
+            item = reader.call(node, path, imports, rules, is_local, extensions)
             if look and (kind := reader.wires(node, imports, rules)) is not None:
                 wiring.add(kind)
         elif node.type == "class_definition":
@@ -250,6 +263,28 @@ def match_python_file(
     crews = tuple(ImportedCrew(crew.match.name, members, index.get(crew.node.id)) for crew, members in imported)
     matches = tuple(_placed(f, reader, tree.root_node) for f in kept)
     return PythonMatches(matches, frozenset(wiring), crews)
+
+
+def _extensions(imports: list[Import], rules: RuleSet) -> dict[str, Signature]:
+    """The ``Shape.EXTENSION`` signatures whose module the file imports, or a module under it, by method name."""
+    modules = {imp.module for imp in imports if not imp.level}
+    found: dict[str, Signature] = {}
+    for sig in rules.signatures:
+        if sig.shape != Shape.EXTENSION or sig.symbol.name is None:
+            continue
+        root = sig.symbol.module
+        if any(m == root or m.startswith(f"{root}.") for m in modules):
+            found.setdefault(sig.symbol.name, sig)
+    return found
+
+
+def _defined_functions(root: tree_sitter.Node, reader: "_Reader") -> set[str]:
+    """The names of every function and method the file defines."""
+    names: set[str] = set()
+    for node, _ in _walk(root):
+        if node.type == "function_definition" and (name := node.child_by_field_name("name")) is not None:
+            names.add(reader.text(name))
+    return names
 
 
 def _placed(f: _Found, reader: "_Reader", root: tree_sitter.Node) -> Match:
@@ -678,9 +713,18 @@ class _Reader:
         imports: ImportTable,
         rules: RuleSet,
         is_local: Callable[[str], bool] | None = None,
+        extensions: Mapping[str, Signature] | None = None,
     ) -> _Found | None:
-        sig = self.find(self.reference(node.child_by_field_name("function")), imports, rules, _CALL_SHAPES)
+        function = node.child_by_field_name("function")
+        sig = self.find(self.reference(function), imports, rules, _CALL_SHAPES)
+        if sig is None and extensions and function is not None and function.type == "attribute":
+            method = function.child_by_field_name("attribute")
+            sig = None if method is None else extensions.get(self.text(method))
+            if sig is not None and self.imported_elsewhere(function.child_by_field_name("object"), imports, sig):
+                return None
         if sig is None:
+            return None
+        if sig.rejects is not None and self.keyword(node, sig.rejects) is not None:
             return None
         if sig.condition == Condition.DEPENDENCY and is_local is not None:
             parts = sig.symbol.module.split(".")
@@ -693,7 +737,7 @@ class _Reader:
         scopes = _scopes(node)
         path_names = self.scope_names(scopes)
         literal = self.literal(self.keyword(node, "name"))
-        name = literal or self.assigned_to(node)
+        name = literal or (None if sig.runs else self.assigned_to(node))
         if name is not None:
             qualified = ".".join([*path_names, name])
         else:
@@ -714,6 +758,20 @@ class _Reader:
         tools = self.tool_names(self.keyword(node, "tools"))
         match = Match(sig, path, node.start_point[0] + 1, name, qualified, model, tools, named=literal is not None)
         return _Found(node, match, _scope_id(node), self.assigned_target(node))
+
+    def imported_elsewhere(self, receiver: tree_sitter.Node | None, imports: ImportTable, sig: Signature) -> bool:
+        """Whether the object an extension method is called on starts with a name the file imports from a
+        module other than the signature's (or one under it): ``factory`` in ``factory.create_agent(...)``."""
+        while receiver is not None and receiver.type == "attribute":
+            receiver = receiver.child_by_field_name("object")
+        if receiver is None or receiver.type != "identifier":
+            return False
+        name, root = self.text(receiver), sig.symbol.module
+        return any(
+            imp.local == name and not (imp.module == root or imp.module.startswith(f"{root}."))
+            for imp in imports.imports
+            if not imp.type_only
+        )
 
     def wires(self, call: tree_sitter.Node, imports: ImportTable, rules: RuleSet) -> Wiring | None:
         """What ``call`` wires tools as: a call of a ``wiring.calls`` symbol or of a ``wiring.methods`` method."""

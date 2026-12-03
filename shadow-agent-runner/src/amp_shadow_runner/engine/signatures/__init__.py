@@ -23,7 +23,8 @@ that uses it:
 - ``FACTORY``: a classmethod of the symbol's class is called, ``ReActAgent.from_tools(...)``. Its symbol is
   the method, as ``ImportTable.resolve`` gives it: ``Symbol("llama_index.core.agent.ReActAgent", "from_tools")``.
 - ``SUBCLASS``: a class derives from the symbol, ``class MyAgent(Agent)``.
-- ``EXTENSION``: a C# extension method is called on any object (see ``Shape.EXTENSION``).
+- ``EXTENSION``: a method is called on any object, a C# extension method or a method every Python chat client
+  of a framework has (see ``Shape.EXTENSION``).
 
 In TypeScript and JavaScript, ``CALL`` covers ``new Agent(...)`` as well as a plain call, and a symbol's
 module is a package root (``@mastra/core``) that also covers the package's subpaths (``@mastra/core/agent``)
@@ -80,9 +81,10 @@ class Shape(StrEnum):
     FACTORY = "factory"
     SUBCLASS = "subclass"
     EXTENSION = "extension"
-    """A C# extension method called on any object, ``client.CreateAIAgent(...)``. Its symbol is the namespace
-    that must be imported for the method to exist, and the method name; with no such ``using`` the call is
-    no match (any class may have a method of that name)."""
+    """A method called on any object: a C# extension method, ``client.CreateAIAgent(...)``, or a Python method
+    every chat client of a framework has, ``client.as_agent(...)``. Its symbol is the module or namespace that
+    must be imported (a C# ``using``, a Python import of it or of a module under it), and the method name; with
+    no such import the call is no match (any class may have a method of that name)."""
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,11 @@ class Signature:
     """The positional argument (0-based) that may pass that agent instead of the keyword."""
     requires: str | None = None
     """A keyword argument the call must pass, with a value other than a literal ``False`` or ``None``, to
-    prove an agent (AutoGen ``ConversableAgent`` needs ``llm_config``). Only for ``CALL`` signatures."""
+    prove an agent (AutoGen ``ConversableAgent`` needs ``llm_config``); without it the call is no match. Only
+    for Python ``CALL`` and ``EXTENSION`` signatures."""
+    rejects: str | None = None
+    """A keyword argument that shows the call is not the signature's when passed: a Foundry agents client's
+    ``create_agent(model=...)`` is not a Microsoft Agent Framework chat client's. Only for Python signatures."""
     condition: Condition | None = None
     """What else proves the agent (see ``Condition``); None for a signature that always proves one."""
     runs: bool = False
