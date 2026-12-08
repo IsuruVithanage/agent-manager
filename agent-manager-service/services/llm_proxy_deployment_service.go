@@ -572,6 +572,22 @@ func (s *LLMProxyDeploymentService) generateLLMProxyDeploymentYAML(proxy *models
 		})
 	}
 
+	// Attach llm-cost so the proxy's analytics event carries llmCost. The gateway
+	// drops the analytics event of the in-pod loopback hop to the provider, so cost
+	// computed on the provider never reaches an analytics publisher.
+	// Response-phase policies execute in reverse list order, so appending llm-cost
+	// last makes it run first at response time, before a response guardrail can
+	// short-circuit the chain or a cost-based rate limit needs the cost.
+	if !hasPolicy(policies, llmCostPolicyName) {
+		policies = append(policies, models.LLMPolicy{
+			Name:    llmCostPolicyName,
+			Version: rateLimitPolicyVersion,
+			Paths: []models.LLMPolicyPath{
+				{Path: "/*", Methods: []string{"*"}},
+			},
+		})
+	}
+
 	// Build provider reference
 	providerRef := LLMProxyDeploymentProvider{
 		ID: provider.Artifact.Handle,
@@ -607,4 +623,14 @@ func (s *LLMProxyDeploymentService) generateLLMProxyDeploymentYAML(proxy *models
 	}
 
 	return string(yamlBytes), nil
+}
+
+// hasPolicy reports whether policies contains a policy with the given name, in any version
+func hasPolicy(policies []models.LLMPolicy, name string) bool {
+	for _, p := range policies {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
 }

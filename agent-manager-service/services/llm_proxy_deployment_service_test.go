@@ -472,8 +472,9 @@ func TestGenerateLLMProxyDeploymentYAML_WithPolicies(t *testing.T) {
 		t.Fatalf("failed to unmarshal YAML: %v", err)
 	}
 
-	if len(deployment.Spec.Policies) != 2 {
-		t.Fatalf("expected 2 policies, got %d", len(deployment.Spec.Policies))
+	// The two user policies, followed by the llm-cost policy AMP always attaches
+	if len(deployment.Spec.Policies) != 3 {
+		t.Fatalf("expected 3 policies, got %d", len(deployment.Spec.Policies))
 	}
 
 	// Check first policy
@@ -492,6 +493,139 @@ func TestGenerateLLMProxyDeploymentYAML_WithPolicies(t *testing.T) {
 	}
 	if policy2.Version != "v2" {
 		t.Errorf("expected version v2, got %s", policy2.Version)
+	}
+}
+
+// TestGenerateLLMProxyDeploymentYAML_AddsLLMCost tests that llm-cost is attached after auth and user policies
+func TestGenerateLLMProxyDeploymentYAML_AddsLLMCost(t *testing.T) {
+	providerUUID := uuid.New().String()
+
+	mockProvider := &models.LLMProvider{
+		UUID: uuid.MustParse(providerUUID),
+		Artifact: &models.Artifact{
+			Handle: "provider-handle",
+		},
+	}
+
+	service := &LLMProxyDeploymentService{
+		providerRepo: providerRepoMock(mockProvider, nil),
+	}
+
+	enabled := true
+	proxy := &models.LLMProxy{
+		Handle: "test-proxy",
+		Configuration: models.LLMProxyConfig{
+			Name:     "Test Proxy",
+			Version:  "1.0.0",
+			Provider: providerUUID,
+			Security: &models.SecurityConfig{
+				Enabled: &enabled,
+				APIKey: &models.APIKeySecurity{
+					Enabled: &enabled,
+					Key:     "x-api-key",
+					In:      "header",
+				},
+			},
+			Policies: []models.LLMPolicy{
+				{
+					Name:    "content-length-guardrail",
+					Version: "v0.1.0",
+					Paths: []models.LLMPolicyPath{
+						{Path: "/chat/completions", Methods: []string{"POST"}},
+					},
+				},
+			},
+		},
+	}
+
+	yamlStr, err := service.generateLLMProxyDeploymentYAML(proxy, "test-org")
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	var deployment LLMProxyDeploymentYAML
+	if err := yaml.Unmarshal([]byte(yamlStr), &deployment); err != nil {
+		t.Fatalf("failed to unmarshal YAML: %v", err)
+	}
+
+	names := make([]string, 0, len(deployment.Spec.Policies))
+	for _, p := range deployment.Spec.Policies {
+		names = append(names, p.Name)
+	}
+	if len(names) != 3 || names[0] != apiKeyAuthPolicyName || names[1] != "content-length-guardrail" || names[2] != llmCostPolicyName {
+		t.Fatalf("expected policies [%s content-length-guardrail %s], got %v", apiKeyAuthPolicyName, llmCostPolicyName, names)
+	}
+
+	cost := deployment.Spec.Policies[2]
+	if cost.Version != rateLimitPolicyVersion {
+		t.Errorf("expected llm-cost version %s, got %s", rateLimitPolicyVersion, cost.Version)
+	}
+	if len(cost.Paths) != 1 {
+		t.Fatalf("expected 1 llm-cost path, got %d", len(cost.Paths))
+	}
+	if cost.Paths[0].Path != "/*" {
+		t.Errorf("expected llm-cost path /*, got %s", cost.Paths[0].Path)
+	}
+	if len(cost.Paths[0].Methods) != 1 || cost.Paths[0].Methods[0] != "*" {
+		t.Errorf("expected llm-cost methods [*], got %v", cost.Paths[0].Methods)
+	}
+	if len(cost.Paths[0].Params) != 0 {
+		t.Errorf("expected no llm-cost params, got %v", cost.Paths[0].Params)
+	}
+}
+
+// TestGenerateLLMProxyDeploymentYAML_LLMCostAlreadyPresent tests that a user-supplied llm-cost is kept and not duplicated
+func TestGenerateLLMProxyDeploymentYAML_LLMCostAlreadyPresent(t *testing.T) {
+	providerUUID := uuid.New().String()
+
+	mockProvider := &models.LLMProvider{
+		UUID: uuid.MustParse(providerUUID),
+		Artifact: &models.Artifact{
+			Handle: "provider-handle",
+		},
+	}
+
+	service := &LLMProxyDeploymentService{
+		providerRepo: providerRepoMock(mockProvider, nil),
+	}
+
+	proxy := &models.LLMProxy{
+		Handle: "test-proxy",
+		Configuration: models.LLMProxyConfig{
+			Name:     "Test Proxy",
+			Version:  "1.0.0",
+			Provider: providerUUID,
+			Policies: []models.LLMPolicy{
+				{
+					Name:    llmCostPolicyName,
+					Version: "v1.0.0",
+					Paths: []models.LLMPolicyPath{
+						{Path: "/chat/completions", Methods: []string{"POST"}},
+					},
+				},
+			},
+		},
+	}
+
+	yamlStr, err := service.generateLLMProxyDeploymentYAML(proxy, "test-org")
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	var deployment LLMProxyDeploymentYAML
+	if err := yaml.Unmarshal([]byte(yamlStr), &deployment); err != nil {
+		t.Fatalf("failed to unmarshal YAML: %v", err)
+	}
+
+	if len(deployment.Spec.Policies) != 1 {
+		t.Fatalf("expected 1 policy, got %d", len(deployment.Spec.Policies))
+	}
+	cost := deployment.Spec.Policies[0]
+	if cost.Name != llmCostPolicyName {
+		t.Fatalf("expected policy %s, got %s", llmCostPolicyName, cost.Name)
+	}
+	if len(cost.Paths) != 1 || cost.Paths[0].Path != "/chat/completions" {
+		t.Errorf("expected the user's llm-cost path /chat/completions to be kept, got %v", cost.Paths)
 	}
 }
 
